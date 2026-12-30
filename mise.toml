@@ -1,3 +1,18 @@
 [tools]
 node = "26"
 pnpm = "12"
+
+[env]
+_.file = ".env"
+
+[tasks.start]
+run = "pnpm start"
+
+[tasks.tunnel-init]
+run = "tunnel-client init --profile codex-bridge --sample sample_mcp_remote_no_auth --tunnel-id \"$TUNNEL_ID\" --mcp-server-url http://127.0.0.1:8787/mcp"
+
+[tasks.tunnel-doctor]
+run = "tunnel-client doctor --profile codex-bridge --explain"
+
+[tasks.tunnel-run]
+run = "tunnel-client run --profile codex-bridge"
