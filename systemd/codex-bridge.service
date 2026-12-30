@@ -1,0 +1,12 @@
+[Unit]
+Description=Codex MCP bridge and tunnel
+
+[Service]
+WorkingDirectory=%h/src/timdorr/codex-bridge
+Environment=PATH=%h/.local/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/linuxbrew/.linuxbrew/bin/mise run up --wait
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

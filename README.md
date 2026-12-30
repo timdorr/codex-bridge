@@ -29,7 +29,7 @@ Edit the ignored `config.json` before starting. Set `projects` to a map of names
 codex app-server daemon version
 # Only if there is no running daemon
 codex app-server daemon start
-pnpm start
+mise run start
 ```
 
 Wait for `Connected to Codex App Server`. The default socket is `$CODEX_HOME/app-server-control/app-server-control.sock`, with `CODEX_HOME` defaulting to `~/.codex`. Codex manages the socket and its symlink. For an existing custom server, set `socket` to its absolute socket **path** in a private user-owned directory. The bridge retries connections without starting, restarting or stopping Codex. Ctrl+C stops the bridge and leaves turns running.
@@ -55,19 +55,17 @@ Codex sends ordinary requests to attached clients and [replays pending requests 
 ## Connect ChatGPT
 
 1. In [Platform Tunnels](https://platform.openai.com/settings/organization/tunnels), create a private tunnel and associate the intended ChatGPT workspace. Creation requires Tunnels Read + Manage. The runtime key and the account selecting the tunnel need Read + Use.
-2. In a separate WSL terminal in this checkout, create the client profile once. Replace `tunnel_...` with the tunnel ID.
-
-```sh
-tunnel-client init --profile codex-bridge --sample sample_mcp_remote_no_auth \
-  --tunnel-id tunnel_... --mcp-server-url http://127.0.0.1:8787/mcp
-```
-
-3. Put `CONTROL_PLANE_API_KEY` in the ignored `.env` as a dotenv assignment. Use a [runtime key](https://platform.openai.com/settings/organization/api-keys). Keep credentials out of the profile, shell history, Codex and the bridge. Load this file only for the tunnel process.
+2. In the ignored `.env`, set `TUNNEL_ID` and `CONTROL_PLANE_API_KEY` as dotenv assignments. Use a [runtime key](https://platform.openai.com/settings/organization/api-keys). Only the three tunnel tasks load this file. Keep the key out of your shell, profile and command arguments.
+3. Create the profile once. It targets the default bridge port and uses `127.0.0.1:8080` for health. If the bridge is running separately, use `mise run tunnel-run` in a second terminal.
 
 ```sh
 chmod 600 .env
-MISE_ENV_FILE="$PWD/.env" mise exec -- tunnel-client run --profile codex-bridge
+mise run tunnel-init
+mise run tunnel-doctor
+mise run tunnel-run
 ```
+
+For subsequent foreground starts with both ports free, run **`mise run up`**. Ctrl+C or either task exiting stops the pair and leaves Codex running.
 
 4. In [ChatGPT Plugins](https://chatgpt.com/plugins), choose **+**, **Add custom MCP server**, then **Tunnel**. Select the tunnel, choose no additional authentication, review access and create the plugin. Enable it in the chat. Rescan after tool or event changes.
 
@@ -99,28 +97,41 @@ The SDK's Events extension targets MCP 2.0. The bridge registers OpenAI's three 
 - **Disconnected**. Check `codex app-server daemon version`, the socket owner, `CODEX_HOME` and the configured port. Check the [App Server protocol](https://developers.openai.com/codex/app-server/) against `codex app-server generate-ts --out "$(mktemp -d)"` after upgrades.
 - **Missing thread**. Verify the exact working directory, server and account. The list excludes archived and noninteractive sessions. Use the returned attach command if a launcher changes your default server.
 - **Uncertain submission**. Inspect the latest turns before retrying. The bridge never replays writes on reconnect. It deduplicates identical submissions for ten minutes across restarts. Preserve `requestKey` on retry. Change it only to deliberately repeat a prompt.
-- **Tunnel offline**. Run `tunnel-client health --port 8080` or `MISE_ENV_FILE="$PWD/.env" mise exec -- tunnel-client doctor --profile codex-bridge`. Check workspace association, key permissions and the profile URL. The tunnel has a 120-second deadline and a 10 MiB envelope limit.
+- **Tunnel offline**. Run `tunnel-client health --port 8080` or `mise run tunnel-doctor --health.listen-addr 127.0.0.1:0`. Check workspace association, key permissions and the profile URL. The tunnel has a 120-second deadline and a 10 MiB envelope limit.
 
-## Optional WSL background operation
+## WSL background operation
 
-Use foreground terminals when `systemctl --user is-system-running` reports `offline`. If the distribution already runs systemd, two user units under `~/.config/systemd/user/` can start at user-manager startup. Use the same `WorkingDirectory` in both and substitute the actual absolute executable paths from `command -v`.
+Use one supervisor. Both run `mise run up --wait`, which waits for the configured bridge port, port 8080 and the `codex-bridge` tunnel profile to clear. When ready to hand off, press Ctrl+C in the old tunnel terminal and then in the old bridge terminal. Expect a brief disconnect. Leaving either running delays takeover.
 
-```ini
-# codex-bridge.service
-[Service]
-WorkingDirectory=%h/src/timdorr/codex-bridge
-ExecStart=/home/linuxbrew/.linuxbrew/bin/mise exec -- pnpm start
-Restart=on-failure
+Service startup checks the shared Codex daemon and calls `codex app-server daemon start` only if the default daemon is absent. It never restarts or stops Codex. A custom socket must be supplied by its owner.
 
-[Install]
-WantedBy=default.target
+### Windows logon task
+
+For Ubuntu without systemd, [the installer](scripts/install-wsl.ps1) registers and starts **Codex Bridge** for the current Windows user. It assumes `timdorr`, this checkout under `~/src/timdorr/codex-bridge` and Linuxbrew. Run once from WSL.
+
+```sh
+powershell.exe -NoProfile -File "$(wslpath -w "$PWD/scripts/install-wsl.ps1")"
 ```
 
-For `codex-tunnel.service`, copy the unit and replace `ExecStart` with the following two lines. Only the tunnel unit reads the key.
+The hidden task keeps `wsl.exe` running after terminals close. It retries failures after one minute and starts at Windows sign-in. A WSL shutdown ends the Linux processes. A retry may reopen WSL. To resume immediately if the task is idle, run `Start-ScheduledTask -TaskName 'Codex Bridge'` in PowerShell.
 
-```ini
-EnvironmentFile=%h/src/timdorr/codex-bridge/.env
-ExecStart=/home/linuxbrew/.linuxbrew/bin/tunnel-client run --profile codex-bridge
+Check the task from WSL. It can show `Running` during handoff, so check both listeners and tunnel readiness too.
+
+```sh
+powershell.exe -NoProfile -Command "Get-ScheduledTask -TaskName 'Codex Bridge' | Select TaskName,State"
+codex app-server daemon version
+ss -ltnp '( sport = :8787 or sport = :8080 )'
+tunnel-client health --port 8080 --require-control-plane-poll
 ```
 
-If you choose this option, run `systemctl --user daemon-reload` and `systemctl --user enable --now codex-bridge.service codex-tunnel.service`. The user manager must be running and WSL must stay awake. Codex still manages its own daemon.
+### systemd alternative
+
+If the distribution runs systemd and the user manager is available, use the [user unit](systemd/codex-bridge.service) instead. It starts with the user manager and requires WSL to stay running.
+
+```sh
+mkdir -p ~/.config/systemd/user
+ln -s "$PWD/systemd/codex-bridge.service" ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now codex-bridge.service
+systemctl --user status codex-bridge.service
+```
