@@ -4,6 +4,7 @@ import type { Turn } from './app-server.ts'
 import type { Destination } from './webhook.ts'
 
 import { ProtocolError } from '@modelcontextprotocol/server'
+import { randomUUID } from 'node:crypto'
 import { userInfo } from 'node:os'
 import { z } from 'zod'
 
@@ -42,7 +43,11 @@ interface Subscription extends Destination {
   turnId?: string | undefined
   since: number
   expires: number
+  instance?: string
+  revision?: number
   last?: string
+  skipped?: string
+  paused?: boolean
   attempts?: number
   retryAt?: number
 }
@@ -79,6 +84,12 @@ function save(record: Subscription) {
   db.prepare('INSERT OR REPLACE INTO subscriptions VALUES (?, ?)').run(record.id, JSON.stringify(record))
 }
 
+/** A replacement can reuse the same subscription ID and start in the same second. */
+function loadInstance(record: Subscription) {
+  const current = load(record.id)
+  if (current && current.instance === record.instance) return current
+}
+
 /** OpenAI also uses events on initialize-based connections. SDK EventsExtension requires MCP 2026-07-28. */
 export function registerEvents({ server }: McpServer) {
   server.setRequestHandler('events/list', { params: z.object({}).optional() }, () => ({ events }))
@@ -100,7 +111,18 @@ export function registerEvents({ server }: McpServer) {
 
     const current = load(id)
     const expires = Date.now() + Math.min(ttlMs ?? lifetime, lifetime)
-    const record = { since, ...current, ...target, name, threadId, turnId, expires }
+    const record: Subscription = {
+      ...(current ?? { since, instance: randomUUID() }),
+      ...target,
+      name,
+      threadId,
+      turnId,
+      expires,
+      revision: (current?.revision ?? 0) + 1,
+      paused: false,
+      attempts: 0,
+      retryAt: 0,
+    }
     if (current && current.secret !== target.secret) {
       record.previous = { secret: current.secret, expires: Date.now() + 300_000 }
     }
@@ -118,13 +140,13 @@ export function registerEvents({ server }: McpServer) {
 }
 
 /**
- * The daemon owns the history. Scan only turn headers, stopping at our last
- * acknowledged turn. An exact turn subscription has no lower time bound.
+ * Scan headers back to the last delivery or nonmatching turn. An exact
+ * turn subscription has no lower time bound.
  */
 async function pending(record: Subscription) {
   const turns: Turn[] = []
   for await (const turn of turnHistory(record.threadId)) {
-    if (turn.id === record.last) break
+    if (turn.id === record.last || turn.id === record.skipped) break
     if (record.turnId) {
       if (record.turnId === turn.id) return turn.status === 'inProgress' ? [] : [turn]
       continue
@@ -138,36 +160,44 @@ async function pending(record: Subscription) {
 }
 
 async function deliver(record: Subscription) {
-  if (record.turnId && record.turnId === record.last) return
+  if (record.paused || (record.turnId && (record.last || record.skipped))) return
   if (record.retryAt && record.retryAt > Date.now()) return
 
   const { project } = await readThread(record.threadId)
   for (const turn of await pending(record)) {
-    // Refresh, expiration and unsubscribe can race with a history read or POST.
-    const current = load(record.id)
-    if (!current || current.since !== record.since) return
+    const current = loadInstance(record)
+    if (!current) return
 
-    if (current.name === `turn.${turn.status}`) {
-      const eventId = 'evt_' + digest([current.id, turn.id])
-      const timestamp = new Date((turn.completedAt ?? turn.startedAt ?? current.since) * 1000).toISOString()
-      const data = { project: project.name, threadId: current.threadId, turnId: turn.id, status: turn.status }
-      const result = await post(current, eventId, { eventId, name: current.name, timestamp, data, cursor: null })
-      const code = 'status' in result ? result.status : 0
-      if (code === 410) return remove(current.id)
-      if (code < 200 || code >= 300) {
-        const attempts = (current.attempts ?? 0) + 1
-        if (attempts < 6 && (code === 0 || code === 408 || code === 429 || code >= 500)) {
-          const latest = load(current.id)
-          if (latest) save({ ...latest, attempts, retryAt: Date.now() + 5000 * 2 ** attempts })
-          return
-        }
-        console.warn(`Delivery of ${current.name} failed (${code}) for ${turn.id}`)
-      }
+    if (current.name !== `turn.${turn.status}`) {
+      save({ ...current, skipped: turn.id })
+      continue
     }
 
-    const latest = load(record.id)
-    if (!latest || latest.since !== record.since) return
-    save({ ...latest, last: turn.id, attempts: 0, retryAt: 0 })
+    const eventId = 'evt_' + digest([current.id, turn.id])
+    const timestamp = new Date((turn.completedAt ?? turn.startedAt ?? current.since) * 1000).toISOString()
+    const data = { project: project.name, threadId: current.threadId, turnId: turn.id, status: turn.status }
+    const payload = { eventId, name: current.name, timestamp, data, cursor: null }
+    const result = await post(current, eventId, payload).catch(() => null)
+    const code = result && 'status' in result ? result.status : 0
+
+    const latest = loadInstance(current)
+    if (!latest) return
+
+    // A renewal keeps successful deliveries but starts a fresh retry budget.
+    if (code >= 200 && code < 300) {
+      save({ ...latest, last: turn.id, attempts: 0, retryAt: 0 })
+      continue
+    }
+    if (latest.revision !== current.revision) return
+    if (code === 410) return remove(current.id)
+
+    const attempts = (current.attempts ?? 0) + 1
+    if (attempts < 6 && (code === 0 || code === 408 || code === 429 || code >= 500)) {
+      return save({ ...latest, attempts, retryAt: Date.now() + 5000 * 2 ** attempts })
+    }
+
+    console.warn(`Delivery of ${current.name} paused (${code}) for ${turn.id} until renewal`)
+    return save({ ...latest, paused: true })
   }
 }
 

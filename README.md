@@ -88,7 +88,11 @@ In an eligible **cloud** chat, ask “Subscribe to turn.completed, turn.failed a
 
 [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events) requires an explicit subscription. Include both IDs to catch a turn that already finished. Thread-only subscriptions follow new completions, including CLI work. Events carry just the project, IDs and status. Approval and input waits are visible through `get_status` and the CLI.
 
-Subscriptions last up to 24 hours per refresh. The bridge verifies and signs outbound HTTPS callbacks, retries transient errors and checks the App Server every 10 seconds to recover missed notifications. Permit outbound HTTPS to the callback host. Private SQLite state in `~/.local/state/codex-bridge` contains subscription secrets, delivery positions and short-lived submission records. Conversation storage stays with Codex.
+Subscriptions last up to 24 hours per refresh. The bridge checks the App Server every 10 seconds to recover missed notifications. It verifies and signs outbound HTTPS callbacks. Permit outbound HTTPS to the callback host.
+
+Only a 2xx response confirms delivery. After six attempts for a transient error or one permanent error, the bridge pauses that subscription. Renew it before it expires to retry the missed event and resume delivery in order. Renewal preserves confirmed deliveries. HTTP 410 removes the subscription.
+
+Private SQLite state in `~/.local/state/codex-bridge` contains subscription secrets, delivery positions and short-lived submission records. Conversation storage stays with Codex.
 
 The SDK's Events extension targets MCP 2.0. The bridge registers OpenAI's three methods on the same endpoint for both MCP 2.0 and Streamable HTTP initialization. If events are missing, rescan the plugin and check cloud task and workspace eligibility. Use `get_status` and `get_result` manually if the hosted connection does not support subscriptions.
 
