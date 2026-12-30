@@ -1,0 +1,8 @@
+{
+  "projects": {
+    "waypoint": "/home/tim/src/oss/redux-waypoint",
+    "wattsup": "/home/tim/src/timdorr/wattsup",
+    "bridge": "/home/tim/src/timdorr/codex-bridge"
+  },
+  "port": 8787
+}
